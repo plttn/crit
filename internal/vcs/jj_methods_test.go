@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -627,7 +628,9 @@ func TestJJFileset(t *testing.T) {
 
 // fakeJJLogging puts a POSIX jj shim first on PATH that appends each
 // subcommand line to a log, answers `log` with commitID, and answers `diff`
-// with a one-line change to the requested file. It returns the log path.
+// with a one-line change to the requested file. A call run with
+// --ignore-working-copy is logged with " #iwc" at the end. It returns the log
+// path.
 func fakeJJLogging(t *testing.T, commitID string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -639,10 +642,11 @@ func fakeJJLogging(t *testing.T, commitID string) string {
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-pager|--color) shift; [ "$1" = "never" ] && shift; continue ;;
+    --ignore-working-copy) iwc=" #iwc"; shift; continue ;;
     *) break ;;
   esac
 done
-echo "$*" >> "` + logPath + `"
+printf '%s\n' "$*$iwc" >> "` + logPath + `"
 case "$1" in
   log) echo "` + commitID + `" ;;
   diff)
@@ -736,5 +740,86 @@ func TestJJVCS_FileDiffUnifiedResolvesBaseOncePerSession(t *testing.T) {
 	}
 	if n := countFakeJJCalls(t, logPath, "diff --git"); n != len(files) {
 		t.Errorf("jj diff --git ran %d times, want %d", n, len(files))
+	}
+}
+
+func fakeJJLogLines(t *testing.T, logPath string) []string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return SplitNonEmpty(string(data))
+}
+
+// A read pass snapshots once; until it ends, jj commands in or under its
+// root skip their own snapshot, and commands elsewhere don't.
+func TestJJVCS_BeginReadPassSkipsSnapshotsUntilEnd(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef01234567"
+	logPath := fakeJJLogging(t, id)
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	j := &JJVCS{}
+
+	end := j.BeginReadPass(root)
+	for _, dir := range []string{root, sub, other} {
+		if _, err := jjCommitIDForRevset(dir, "trunk()"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end()
+	end() // ending twice is harmless
+	if _, err := jjCommitIDForRevset(root, "trunk()"); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		"log -r @ --no-graph -T commit_id ++ \"\\n\"",            // the pass's one snapshot
+		"log -r trunk() --no-graph -T commit_id ++ \"\\n\" #iwc", // root
+		"log -r trunk() --no-graph -T commit_id ++ \"\\n\" #iwc", // under root
+		"log -r trunk() --no-graph -T commit_id ++ \"\\n\"",      // another repo
+		"log -r trunk() --no-graph -T commit_id ++ \"\\n\"",      // after end
+	}
+	if got := fakeJJLogLines(t, logPath); !reflect.DeepEqual(got, want) {
+		t.Errorf("jj calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Passes nest: the root stays in a pass until every pass on it has ended.
+func TestJJVCS_BeginReadPassNests(t *testing.T) {
+	fakeJJLogging(t, "0123456789abcdef0123456789abcdef01234567")
+	root := t.TempDir()
+	j := &JJVCS{}
+	endOuter := j.BeginReadPass(root)
+	endInner := j.BeginReadPass(root)
+	endInner()
+	if !jjInReadPass(root) {
+		t.Fatal("root left its read pass when only the inner pass ended")
+	}
+	endOuter()
+	if jjInReadPass(root) {
+		t.Fatal("root still in a read pass after both passes ended")
+	}
+}
+
+// If the snapshot fails, no pass opens: commands keep taking their own.
+func TestJJVCS_BeginReadPassWithoutSnapshotOpensNoPass(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake jj shim is a POSIX shell script")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "jj"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	root := t.TempDir()
+	end := (&JJVCS{}).BeginReadPass(root)
+	defer end()
+	if jjInReadPass(root) {
+		t.Fatal("read pass opened though the snapshot failed")
 	}
 }

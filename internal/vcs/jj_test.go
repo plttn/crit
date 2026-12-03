@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -258,4 +259,50 @@ func stringTrimSpace(s string) string {
 		s = s[1:]
 	}
 	return s
+}
+
+// Against real jj: inside a read pass, commands succeed and see the working
+// copy as of the pass's snapshot; after it ends, they see later edits again.
+func TestJJVCS_ReadPassSeesSnapshotOfWorkingCopy(t *testing.T) {
+	work := initTestJJCloneWithOriginMain(t)
+	j := &JJVCS{}
+	runJJWithUser(t, work, "new", "main@origin")
+	base := runJJ(t, work, "log", "-r", "main@origin", "--no-graph", "-T", "commit_id")
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(work, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := func() []string {
+		t.Helper()
+		files, err := j.ChangedFilesFromBaseInDir(base, work)
+		if err != nil {
+			t.Fatalf("ChangedFilesFromBaseInDir: %v", err)
+		}
+		var paths []string
+		for _, f := range files {
+			paths = append(paths, f.Path)
+		}
+		return paths
+	}
+
+	write("app.txt", "edited before the pass\n")
+	end := j.BeginReadPass(work)
+	write("late.txt", "written after the snapshot\n")
+
+	if got := changed(); !reflect.DeepEqual(got, []string{"app.txt"}) {
+		t.Errorf("in the pass, changed files = %v, want [app.txt] (late.txt came after the snapshot)", got)
+	}
+	if hunks, err := j.FileDiffUnified("app.txt", base, work, false); err != nil || len(hunks) == 0 {
+		t.Errorf("in the pass, FileDiffUnified(app.txt) = %d hunks, %v", len(hunks), err)
+	}
+	if data, err := j.ReadFileAtSHA(base, "app.txt", work); err != nil || string(data) != "base\n" {
+		t.Errorf("in the pass, ReadFileAtSHA = %q, %v", data, err)
+	}
+	end()
+
+	if got := changed(); !reflect.DeepEqual(got, []string{"app.txt", "late.txt"}) {
+		t.Errorf("after the pass, changed files = %v, want [app.txt late.txt]", got)
+	}
 }

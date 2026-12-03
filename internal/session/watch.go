@@ -713,7 +713,10 @@ func (s *Session) handleRoundCompleteGit() {
 	defer s.finishRoundPending(seq)
 	s.mu.RLock()
 	edits := s.lastRoundEdits
+	vc, repoRoot := s.VCS, s.RepoRoot
 	s.mu.RUnlock()
+	// The agent has finished its edits: read the tree once for the whole round.
+	defer beginVCSReadPass(vc, repoRoot)()
 
 	s.loadResolvedComments()
 

@@ -145,6 +145,17 @@ type InitialChangeSnapshotter interface {
 	InitialChangesAndScopes(baseRef, dir string) (changes []FileChange, scopes []string, ok bool, err error)
 }
 
+// ReadPasser is an optional fast path for VCS backends whose commands first
+// record the working copy (jj snapshots it on every command, which costs most
+// of a second on a large repo). BeginReadPass records it once; until end is
+// called, commands run in or under root reuse that record instead of taking
+// their own, so they see the working copy as of the BeginReadPass call. Open a
+// pass only around a burst of reads that should see one consistent tree, such
+// as session start or a round refresh.
+type ReadPasser interface {
+	BeginReadPass(root string) (end func())
+}
+
 // DetectVCS returns the appropriate VCS backend for the current directory.
 // If vcsOverride is set ("git", "sl"/"sapling", or "jj"), that backend is
 // preferred but falls back to git if the requested backend isn't available.

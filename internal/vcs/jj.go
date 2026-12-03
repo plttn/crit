@@ -437,7 +437,11 @@ func jjCommandBytesInDir(dir string, args ...string) ([]byte, error) {
 }
 
 func jjCommandBytesInDirCtx(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmdArgs := append([]string{"--no-pager", "--color", "never"}, args...)
+	cmdArgs := []string{"--no-pager", "--color", "never"}
+	if jjInReadPass(dir) {
+		cmdArgs = append(cmdArgs, "--ignore-working-copy")
+	}
+	cmdArgs = append(cmdArgs, args...)
 	cmd := exec.CommandContext(ctx, "jj", cmdArgs...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -453,6 +457,80 @@ func jjCommandBytesInDirCtx(ctx context.Context, dir string, args ...string) ([]
 		return stdout.Bytes(), fmt.Errorf("jj %s: %w", strings.Join(args, " "), err)
 	}
 	return stdout.Bytes(), nil
+}
+
+// jjReadPasses counts the open read passes per canonical repo root. See
+// JJVCS.BeginReadPass.
+var (
+	jjReadPassMu sync.Mutex
+	jjReadPasses = map[string]int{}
+)
+
+// BeginReadPass implements vcs.ReadPasser. Every jj command snapshots the
+// working copy before it runs, which costs most of a second on a large repo.
+// BeginReadPass takes one snapshot, then, until end is called, runs each jj
+// command in or under root with --ignore-working-copy. Those commands see the
+// working copy as of the snapshot. Crit runs only read-only jj commands, so
+// skipping their snapshot never leaves the working copy stale. If the
+// snapshot fails, no pass opens and commands snapshot as usual.
+func (j *JJVCS) BeginReadPass(root string) (end func()) {
+	key := jjCanonicalDir(root)
+	if key == "" {
+		return func() {}
+	}
+	if _, err := jjCommitIDForRevset(root, "@"); err != nil {
+		return func() {}
+	}
+	jjReadPassMu.Lock()
+	jjReadPasses[key]++
+	jjReadPassMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			jjReadPassMu.Lock()
+			defer jjReadPassMu.Unlock()
+			if jjReadPasses[key]--; jjReadPasses[key] <= 0 {
+				delete(jjReadPasses, key)
+			}
+		})
+	}
+}
+
+// jjInReadPass reports whether dir ("" for the current directory) is inside
+// a repo root with an open read pass.
+func jjInReadPass(dir string) bool {
+	jjReadPassMu.Lock()
+	defer jjReadPassMu.Unlock()
+	if len(jjReadPasses) == 0 {
+		return false
+	}
+	d := jjCanonicalDir(dir)
+	if d == "" {
+		return false
+	}
+	for root := range jjReadPasses {
+		if d == root || strings.HasPrefix(d, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// jjCanonicalDir returns dir ("" for the current directory) as an absolute
+// path with symlinks resolved, so /var and /private/var on macOS compare
+// equal. It returns "" when the path can't be resolved.
+func jjCanonicalDir(dir string) string {
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
+	return filepath.Clean(abs)
 }
 
 func resolveJJDefaultBaseInDir(dir string) (name, sha string) {

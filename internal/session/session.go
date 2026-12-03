@@ -826,6 +826,17 @@ func populateEagerFileDiff(fe *FileEntry, fc vcs.FileChange, baseRef, root strin
 	}
 }
 
+// beginVCSReadPass opens a read pass on backends that offer one
+// (vcs.ReadPasser): jj then snapshots the working copy once for the whole
+// burst of reads instead of once per command. Call the returned end when the
+// burst is over; it is a no-op for other backends.
+func beginVCSReadPass(v vcs.VCS, root string) (end func()) {
+	if rp, ok := v.(vcs.ReadPasser); ok && root != "" {
+		return rp.BeginReadPass(root)
+	}
+	return func() {}
+}
+
 // NewSessionFromGit creates a session by auto-detecting changed files via git.
 // It delegates to NewGitSession with a vcs.GitVCS backend.
 // Retained for test compatibility; production code uses NewGitSession directly.
@@ -943,6 +954,7 @@ func newGitSession(v vcs.VCS, ignorePatterns []string, requireChanges bool) (*Se
 	if err != nil {
 		return nil, fmt.Errorf("not a %s repository: %w", v.Name(), err)
 	}
+	defer beginVCSReadPass(v, root)()
 
 	branch, baseRef, resolvedBase, changes, initialScopes, err := detectVCSChangesAndScopes(v, root, ignorePatterns)
 	if errors.Is(err, ErrNoChangedFiles) && !requireChanges {

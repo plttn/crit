@@ -873,6 +873,7 @@ func (s *Session) buildFilesForWorkingTree(v vcs.VCS, repoRoot string) ([]*FileE
 		s.mu.RUnlock()
 		return files, baseRef, nil
 	}
+	defer beginVCSReadPass(v, repoRoot)()
 	s.mu.RLock()
 	ignorePatterns := s.IgnorePatterns
 	s.mu.RUnlock()
